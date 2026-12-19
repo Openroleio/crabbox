@@ -224,6 +224,50 @@ for sib in "${SIBLINGS[@]:-}"; do
   fi
 done
 
+# One seed of the box's repository: the commits of BUNDLE_REFS that the given tips do not reach (all of
+# them without a tip; no bundle when none is missing), then the refs. The box moves its refs only after
+# every object of the head and of both base tips is there. `unbundle`, not `fetch`: a fetch skips the
+# objects of a commit it already has, so it would not repair a box that lost one. Returns the failing
+# step's status: the caller may run it where `set -e` does not act.
+SEED_BYTES=0
+place_seed() { # [<tip the box has>...]
+  local refs=("${BUNDLE_REFS[@]}") missing=all seed=""
+  if [ $# -gt 0 ]; then
+    refs+=(--not "$@")
+    missing=$(git rev-list --max-count=1 "${refs[@]}") || return
+  fi
+  if [ -n "$missing" ]; then
+    git bundle create "$BUNDLE" "${refs[@]}" || return
+    if [ $# -eq 0 ] && [ -n "$FETCHED_BASE" ]; then
+      test "$(git bundle list-heads "$BUNDLE" "refs/remotes/origin/$BASE_BRANCH")" = \
+        "$FETCHED_BASE refs/remotes/origin/$BASE_BRANCH" || return
+    fi
+    seed=$REMOTE_SEED
+    REMOTE_BUNDLE=1
+    SEED_BYTES=$((SEED_BYTES + $(wc -c <"$BUNDLE")))
+    rssh "cat > $seed" <"$BUNDLE" || return
+  fi
+  # shellcheck disable=SC2016 # Variables expand in the remote bash -c.
+  rssh_args bash -c '
+    set -eo pipefail; cd "$1"
+    git init -q -b "$2" 2>/dev/null || true
+    [ -z "$7" ] || git bundle unbundle "$7" >/dev/null
+    for oid in "$3" "$5" "$6"; do
+      [ -z "$oid" ] || git rev-list --objects --no-walk --quiet "$oid^{commit}"
+    done
+    git update-ref "refs/heads/$2" "$3"
+    if [ -n "$5" ] && [ "$2" != "$4" ]; then git update-ref "refs/heads/$4" "$5"; fi
+    if [ -n "$6" ]; then
+      git update-ref "refs/remotes/origin/$4" "$6"
+      test "$(git rev-parse "refs/remotes/origin/$4")" = "$6"
+    fi
+    git symbolic-ref HEAD "refs/heads/$2"; git reset -q --mixed "refs/heads/$2"
+    test "$(git rev-parse HEAD)" = "$3"
+    [ -z "$7" ] || { rm -f "$7"; git maintenance run --auto --quiet --detach || true; }
+    git log --oneline -1' \
+    _ "$WORKROOT" "$BRANCH" "$LOCAL_HEAD" "$BASE_BRANCH" "$LOCAL_BASE" "$FETCHED_BASE" "$seed"
+}
+
 echo "== git seed =="
 BRANCH=$(git rev-parse --abbrev-ref HEAD)
 LOCAL_HEAD=$(git rev-parse HEAD)
@@ -262,21 +306,28 @@ else
     BUNDLE_REFS+=("refs/heads/$BASE_BRANCH")
   fi
   [ -z "$FETCHED_BASE" ] || BUNDLE_REFS+=("refs/remotes/origin/$BASE_BRANCH")
-  git bundle create "$BUNDLE" "${BUNDLE_REFS[@]}"
-  if [ -n "$FETCHED_BASE" ]; then
-    test "$(git bundle list-heads "$BUNDLE" "refs/remotes/origin/$BASE_BRANCH")" = \
-      "$FETCHED_BASE refs/remotes/origin/$BASE_BRANCH"
-  fi
   # One seed file per converge: two lanes on one host converge at the same time.
   REMOTE_SEED="/tmp/seed.$(basename "$BUNDLE").bundle"
-  REMOTE_BUNDLE=1
-  rssh "cat > $REMOTE_SEED" <"$BUNDLE"
+  SEED_START=$SECONDS
+  # The box's branch tips this checkout has too; a failed query reads as none. They only make the bundle
+  # smaller: the box program decides whether the result is complete.
+  # shellcheck disable=SC2016 # Variables expand in the remote bash -c.
+  mapfile -t SHARED_TIPS < <(
+    rssh_args bash -c 'cd "$1" && git for-each-ref --format="%(objectname)" refs/heads refs/remotes' \
+      _ "$WORKROOT" 2>/dev/null </dev/null |
+      git cat-file --batch-check | sed -nE 's/^([0-9a-f]+) commit [0-9]+$/\1/p' | sort -u
+  )
+  SEED_SENT=full
+  if [ "${#SHARED_TIPS[@]}" -gt 0 ] && place_seed "${SHARED_TIPS[@]}"; then
+    SEED_SENT=changes
+  else
+    [ "${#SHARED_TIPS[@]}" -eq 0 ] || echo "git seed: changes not applied, sending the full history"
+    place_seed
+  fi
   rm -f "$BUNDLE"
   BUNDLE=""
-  # shellcheck disable=SC2016 # Variables expand in the remote bash -c.
-  rssh_args bash -c 'set -e; cd "$1"; git init -q -b "$2" 2>/dev/null || true; git fetch -q "$7" "$2"; git update-ref "refs/heads/$2" FETCH_HEAD; if [ -n "$5" ] && [ "$2" != "$4" ]; then git fetch -q "$7" "$4"; git update-ref "refs/heads/$4" FETCH_HEAD; fi; if [ -n "$6" ]; then git fetch -q "$7" "refs/remotes/origin/$4"; git update-ref "refs/remotes/origin/$4" "$6"; test "$(git rev-parse "refs/remotes/origin/$4")" = "$6"; git cat-file -e "$6^{commit}"; fi; git symbolic-ref HEAD "refs/heads/$2"; git reset -q --mixed "$2"; test "$(git rev-parse HEAD)" = "$3"; rm -f "$7"; git log --oneline -1' \
-    _ "$WORKROOT" "$BRANCH" "$LOCAL_HEAD" "$BASE_BRANCH" "$LOCAL_BASE" "$FETCHED_BASE" "$REMOTE_SEED"
   REMOTE_BUNDLE=0
+  echo "git seed: sent $SEED_SENT bytes=$SEED_BYTES seconds=$((SECONDS - SEED_START))"
 fi
 
 if [ -n "$BASE_BRANCH" ] && [ -z "$FETCHED_BASE" ]; then

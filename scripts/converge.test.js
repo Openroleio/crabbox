@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -27,7 +28,17 @@ if [[ "$#" != 1 ]]; then exit 43; fi
 if [[ "$1" == 'cat > /tmp/seed.'*'.bundle' ]]; then
   cat >"$CRABBOX_TEST_STATE/uploaded.bundle"
   if [[ "\${CRABBOX_TEST_EXEC_REMOTE:-0}" == 1 ]]; then
-    cp "$CRABBOX_TEST_STATE/uploaded.bundle" "\${1#cat > }"
+    # state/uploads names what happens to the next uploads, one per line: ok or cut.
+    upload=ok
+    if [[ -s "$CRABBOX_TEST_STATE/uploads" ]]; then
+      read -r upload <"$CRABBOX_TEST_STATE/uploads"
+      sed -i 1d "$CRABBOX_TEST_STATE/uploads"
+    fi
+    if [[ "$upload" == cut ]]; then
+      head -c 120 "$CRABBOX_TEST_STATE/uploaded.bundle" >"\${1#cat > }"
+    else
+      cp "$CRABBOX_TEST_STATE/uploaded.bundle" "\${1#cat > }"
+    fi
   fi
   exit
 fi
@@ -75,7 +86,7 @@ if [[ "$script" == *'git rev-parse --verify'* ]]; then
   [[ -f "$CRABBOX_TEST_STATE/remote-ref" ]] && cat "$CRABBOX_TEST_STATE/remote-ref"
   exit
 fi
-if [[ "$script" == *'git fetch -q'* ]]; then
+if [[ "$script" == *'git update-ref "refs/heads/'* ]]; then
   [[ "\${CRABBOX_TEST_REMOTE_FAIL:-0}" == 1 ]] && exit 41
   printf '%s\\n' "\${6:-}" >"$CRABBOX_TEST_STATE/remote-branch"
   printf '%s\\n' "\${7:-}" >"$CRABBOX_TEST_STATE/remote-ref"
@@ -766,6 +777,199 @@ test("dependency failure is emitted once and prevents the gate", () => {
   assert.equal(result.status, 45, result.stdout + result.stderr);
   assert.match(result.stderr, /deps failed/);
   assert.equal(calls.match(/mix deps.get/g)?.length, 1);
-  assert.match(calls, /run --id fresh-box --no-sync --no-hydrate -- bash -lc mix deps.get/);
+  assert.match(calls, /run --id fresh-box --no-sync --no-hydrate -- bash -lc \[ ! -f mix\.exs \] \|\| mix deps\.get/);
   assert.doesNotMatch(calls, /crabbox job run gate/);
 });
+
+const BOX_ARGS = ["--slug", "given-box", "--lease", "cbx_given"];
+
+function commitFile(dir, name, content) {
+  fs.writeFileSync(path.join(dir, name), content);
+  git(dir, ["add", name]);
+  git(dir, ["commit", "-qm", name]);
+  return git(dir, ["rev-parse", "HEAD"]);
+}
+
+// Branch `work` beside `main`, with a 200 KB file in their shared history, and a box that has both.
+// Each `main` and `work` also hold a file of their own, so each tip has a blob only it reaches.
+function seededBox(t, { origin = false } = {}) {
+  const f = fixture("main");
+  const remote = realTarget(f);
+  t.after(() => cleanupRealTarget(f, remote));
+  const shared = commitFile(f.dir, "big.bin", randomBytes(200_000));
+  git(f.dir, ["checkout", "-qb", "work"]);
+  commitFile(f.dir, "work.txt", "work\n");
+  git(f.dir, ["checkout", "-q", "main"]);
+  const base = commitFile(f.dir, "base.txt", "base\n");
+  if (origin) addOrigin(f);
+  git(f.dir, ["checkout", "-q", "work"]);
+  const run = (extra = []) => invoke(f, [...BOX_ARGS, ...extra], remote.env);
+  const first = run();
+  assert.equal(first.status, 0, first.stdout + first.stderr);
+  return { f, remote, shared, base, run, first: sent(first) };
+}
+
+function sent(result) {
+  const match = result.stdout.match(/^git seed: sent (full|changes) bytes=(\d+) seconds=\d+$/m);
+  assert.ok(match, result.stdout + result.stderr);
+  return { kind: match[1], bytes: Number(match[2]) };
+}
+
+function assertBoxRefs(box, refs) {
+  for (const [ref, oid] of Object.entries(refs)) {
+    assert.equal(git(box.remote.target, ["rev-parse", ref]), oid, ref);
+  }
+  git(box.remote.target, ["fsck", "--connectivity-only"]);
+}
+
+// Loses one object of the box's repository, as a damaged lane folder would.
+function loseObject(box, spec) {
+  const oid = git(box.f.dir, ["rev-parse", spec]);
+  const objects = path.join(box.remote.target, ".git", "objects");
+  const packs = path.join(objects, "pack");
+  for (const name of fs.readdirSync(packs).filter((file) => file.endsWith(".pack"))) {
+    const pack = fs.readFileSync(path.join(packs, name));
+    for (const ext of ["pack", "idx", "rev"]) {
+      fs.rmSync(path.join(packs, name.replace(/pack$/, ext)), { force: true });
+    }
+    const unpacked = spawnSync("git", ["unpack-objects", "-q"], {
+      cwd: box.remote.target,
+      input: pack,
+    });
+    assert.equal(unpacked.status, 0, String(unpacked.stderr));
+  }
+  fs.rmSync(path.join(objects, oid.slice(0, 2), oid.slice(2)));
+  return oid;
+}
+
+function planUploads(box, ...uploads) {
+  fs.writeFileSync(path.join(box.f.state, "uploads"), uploads.map((upload) => `${upload}\n`).join(""));
+}
+
+function assertNoSeedFiles(box) {
+  const calls = fs.readFileSync(box.f.log, "utf8");
+  for (const [, file] of calls.matchAll(/cat > (\/tmp\/seed\.\S+\.bundle)/g)) {
+    assert.equal(fs.existsSync(file), false, file);
+  }
+  const local = fs.readdirSync(box.f.dir).filter((name) => name.startsWith("crabbox-converge."));
+  assert.deepEqual(local, []);
+}
+
+test("CV-1: a new commit sends only its own objects", (t) => {
+  const box = seededBox(t);
+  assert.equal(box.first.kind, "full");
+  const head = commitFile(box.f.dir, "next.txt", "next\n");
+  const result = box.run();
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, new RegExp(`git seed: placing ${head}`));
+  const { kind, bytes } = sent(result);
+  assert.equal(kind, "changes");
+  assert.ok(bytes > 0 && bytes * 10 < box.first.bytes, `${bytes} of ${box.first.bytes}`);
+  assertBoxRefs(box, { HEAD: head, "refs/heads/work": head, "refs/heads/main": box.base });
+  assertNoSeedFiles(box);
+});
+
+test("CV-2: a branch moved back to a commit the box has sends no bundle", (t) => {
+  const box = seededBox(t);
+  git(box.f.dir, ["reset", "-q", "--hard", box.shared]);
+  fs.rmSync(path.join(box.f.state, "uploaded.bundle"));
+  const result = box.run();
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.deepEqual(sent(result), { kind: "changes", bytes: 0 });
+  assert.equal(fs.existsSync(path.join(box.f.state, "uploaded.bundle")), false);
+  assertBoxRefs(box, { HEAD: box.shared, "refs/heads/main": box.base });
+});
+
+test("CV-3: a box that shares no commit gets the full history", (t) => {
+  const f = fixture("main");
+  const remote = realTarget(f);
+  t.after(() => cleanupRealTarget(f, remote));
+  git(remote.target, ["init", "-q", "-b", "other"]);
+  git(remote.target, ["config", "user.email", "other@example.com"]);
+  git(remote.target, ["config", "user.name", "Other"]);
+  commitFile(remote.target, "other.txt", "other\n");
+  const head = git(f.dir, ["rev-parse", "HEAD"]);
+  const result = invoke(f, BOX_ARGS, remote.env);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(sent(result).kind, "full");
+  assert.doesNotMatch(result.stdout, /changes not applied/);
+  assertBoxRefs({ remote }, { HEAD: head });
+});
+
+test("CV-4: a blob the box's head lost comes back with the full history", (t) => {
+  const box = seededBox(t);
+  const blob = loseObject(box, "work:work.txt");
+  const same = box.run();
+  assert.equal(same.status, 0, same.stdout + same.stderr);
+  assert.match(same.stdout, /git seed: unchanged, skipping/);
+
+  const head = commitFile(box.f.dir, "next.txt", "next\n");
+  const result = box.run();
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /git seed: changes not applied, sending the full history/);
+  assert.equal(sent(result).kind, "full");
+  git(box.remote.target, ["cat-file", "-e", blob]);
+  assertBoxRefs(box, { HEAD: head });
+});
+
+test("CV-5: a cut small bundle falls back to the full one; a cut full one stops the converge", (t) => {
+  const box = seededBox(t);
+  const head = commitFile(box.f.dir, "next.txt", "next\n");
+  planUploads(box, "cut");
+  const recovered = box.run();
+  assert.equal(recovered.status, 0, recovered.stdout + recovered.stderr);
+  assert.equal(sent(recovered).kind, "full");
+  assert.ok(sent(recovered).bytes > box.first.bytes);
+  assertBoxRefs(box, { HEAD: head });
+  assertNoSeedFiles(box);
+
+  commitFile(box.f.dir, "later.txt", "later\n");
+  planUploads(box, "cut", "cut");
+  const refused = box.run(["--gate-job", "gate"]);
+  assert.notEqual(refused.status, 0, refused.stdout + refused.stderr);
+  assert.doesNotMatch(fs.readFileSync(box.f.log, "utf8"), /crabbox job run/);
+  assertBoxRefs(box, { HEAD: head });
+  assertNoSeedFiles(box);
+});
+
+for (const origin of [false, true]) {
+  test(`CV-6: an unmoved base stays right on the box (origin ref: ${origin})`, (t) => {
+    const box = seededBox(t, { origin });
+    const head = commitFile(box.f.dir, "next.txt", "next\n");
+    const result = box.run();
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.equal(sent(result).kind, "changes");
+    const refs = { HEAD: head, "refs/heads/main": box.base };
+    if (origin) refs["refs/remotes/origin/main"] = box.base;
+    assertBoxRefs(box, refs);
+  });
+}
+
+for (const [shape, move] of [
+  ["small bundle", (box) => commitFile(box.f.dir, "next.txt", "next\n")],
+  ["refs only", (box) => git(box.f.dir, ["reset", "-q", "--hard", box.shared])],
+]) {
+  test(`CV-7: a blob only the base lost comes back with the full history (${shape})`, (t) => {
+    const box = seededBox(t);
+    const blob = loseObject(box, "main:base.txt");
+    move(box);
+    const result = box.run();
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.equal(sent(result).kind, "full");
+    git(box.remote.target, ["cat-file", "-e", blob]);
+    assertBoxRefs(box, { HEAD: git(box.f.dir, ["rev-parse", "HEAD"]), "refs/heads/main": box.base });
+  });
+
+  test(`CV-8: a box that cannot be repaired keeps its refs and runs no gate (${shape})`, (t) => {
+    const box = seededBox(t);
+    const before = git(box.remote.target, ["for-each-ref"]);
+    loseObject(box, "main:base.txt");
+    move(box);
+    planUploads(box, ...(shape === "refs only" ? ["cut"] : ["ok", "cut"]));
+    const result = box.run(["--gate-job", "gate"]);
+    assert.notEqual(result.status, 0, result.stdout + result.stderr);
+    assert.doesNotMatch(fs.readFileSync(box.f.log, "utf8"), /crabbox job run/);
+    assert.equal(git(box.remote.target, ["for-each-ref"]), before);
+    assertNoSeedFiles(box);
+  });
+}
