@@ -52,6 +52,10 @@ if [[ "\${CRABBOX_TEST_EXEC_REMOTE:-0}" == 1 ]]; then
     head -c 1 | "$@"
     exit $?
   fi
+  if [[ "$script" == *'git for-each-ref'* && "\${CRABBOX_TEST_TIPS_FAIL:-0}" == 1 ]]; then
+    "$@"
+    exit 255
+  fi
   exec "$@"
 fi
 if [[ "$script" == *'cat "$1"'* ]]; then
@@ -973,3 +977,15 @@ for (const [shape, move] of [
     assertNoSeedFiles(box);
   });
 }
+
+test("CV-9: a tip query that fails after printing tips sends the full history", (t) => {
+  const box = seededBox(t);
+  const head = commitFile(box.f.dir, "next.txt", "next\n");
+  box.remote.env.CRABBOX_TEST_TIPS_FAIL = "1";
+  const result = box.run();
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(sent(result).kind, "full");
+  assert.doesNotMatch(result.stdout, /changes not applied/);
+  assertBoxRefs(box, { HEAD: head });
+  assertNoSeedFiles(box);
+});

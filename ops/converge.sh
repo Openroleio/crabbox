@@ -312,11 +312,12 @@ else
   # The box's branch tips this checkout has too; a failed query reads as none. They only make the bundle
   # smaller: the box program decides whether the result is complete.
   # shellcheck disable=SC2016 # Variables expand in the remote bash -c.
-  mapfile -t SHARED_TIPS < <(
+  {
     rssh_args bash -c 'cd "$1" && git for-each-ref --format="%(objectname)" refs/heads refs/remotes' \
       _ "$WORKROOT" 2>/dev/null </dev/null |
       git cat-file --batch-check | sed -nE 's/^([0-9a-f]+) commit [0-9]+$/\1/p' | sort -u
-  )
+  } >"$BUNDLE" || : >"$BUNDLE"
+  mapfile -t SHARED_TIPS <"$BUNDLE"
   SEED_SENT=full
   if [ "${#SHARED_TIPS[@]}" -gt 0 ] && place_seed "${SHARED_TIPS[@]}"; then
     SEED_SENT=changes
